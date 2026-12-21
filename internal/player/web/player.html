@@ -1,0 +1,366 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vinyl</title>
+<style>
+/* A music video's page shows its picture, filling the web view. */
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+video { display: block; width: 100%; height: 100%; object-fit: contain; }
+</style>
+<script src="/hls.js"></script>
+<script>
+// Plays what Vinyl asks, one track at a time, each in an audio element of
+// its own, so that the events of one gone never pass for the next's: a
+// video element in the page that plays music videos, which shows it.
+let cur = null, volume = 1;
+// keySystem decrypts what plays: Widevine, or FairPlay where WebKit plays.
+const ks = typeof location === 'undefined' ? null : /[?&]ks=([^&]*)/.exec(location.search);
+const keySystem = ks ? decodeURIComponent(ks[1]) : 'com.widevine.alpha';
+const videoPage = typeof location !== 'undefined' && /[?&]video=1(&|$)/.test(location.search);
+const send = (gen, type, t, msg, seq, seekSeq) => fetch('/event', {
+  method: 'POST',
+  body: JSON.stringify({ gen, type, t: t || 0, msg: msg || '', seq: seq || 0, seekSeq: seekSeq || 0 }),
+}).catch(() => {});
+const sendOrdered = (track, type, t, msg, seq, seekSeq) => {
+  const body = JSON.stringify({ gen: track.gen, type, t: t || 0, msg: msg || '', seq: seq || 0, seekSeq: seekSeq || 0 });
+  track.eventChain = track.eventChain.then(() => fetch('/event', { method: 'POST', body })).catch(() => {});
+};
+
+// rest stops loading what plays once it has been paused half a minute; wake
+// loads again, from where it is, what that stopped.
+function rest(t) {
+  clearTimeout(t.pauseTimer);
+  t.pauseTimer = setTimeout(() => {
+    if (cur === t && !t.want) { t.hls.stopLoad(); t.stopped = true; }
+  }, 30000);
+}
+function wake(t) {
+  clearTimeout(t.pauseTimer);
+  if (t.stopped) { t.hls.startLoad(t.a.currentTime); t.stopped = false; }
+}
+
+// The media keys' and Control Center's skips and seeks come to the page,
+// which WebKit shows the system as what plays: Vinyl carries them out.
+// WebKit forgets what the page handles while no element plays, as when the
+// page loads, and offers the system its own commands instead, which skip 15
+// seconds rather than to the next track (#30): each element takes them anew
+// as it plays.
+// What the page handles is all WebKit offers beside play and pause, so
+// seeking is one of them.
+function takeSystemActions() {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession) return;
+  for (const [action, type] of [['nexttrack', 'system-next'], ['previoustrack', 'system-previous'], ['seekto', 'system-seek']]) {
+    try {
+      navigator.mediaSession.setActionHandler(action, (d) => { if (cur) send(cur.gen, type, action === 'seekto' ? d.seekTime : cur.a.currentTime); });
+    } catch {}
+  }
+}
+takeSystemActions();
+
+// certificate is FairPlay's, asked for once: the licence service's key.
+let certificate = null;
+
+// nativeFairPlay plays as Safari's web player does, in WebKit's own HLS:
+// it asks for the key of the skd:// URI the manifest names (webkitneedkey),
+// which the prefixed key system turns into a licence request with the
+// asset's ID and the certificate. It answers what load uses of hls.js.
+function nativeFairPlay(gen, a) {
+  const handlers = [];
+  let session = null;
+  const fail = (details, code) => handlers.forEach((h) => h(Hls.Events.ERROR, { fatal: true, type: Hls.ErrorTypes.KEY_SYSTEM_ERROR, details, response: code ? { code } : undefined }));
+  a.addEventListener('webkitneedkey', async (e) => {
+    try {
+      if (!certificate) certificate = fetch('/cert?gen=' + gen).then((r) => {
+        if (!r.ok) throw new Error('certificate http=' + r.status);
+        return r.arrayBuffer();
+      });
+      const cert = new Uint8Array(await certificate.catch((err) => { certificate = null; throw err; }));
+      const init = new Uint8Array(e.initData);
+      const view = new DataView(init.buffer, init.byteOffset, init.byteLength);
+      const uri = init.byteLength > 4 && view.getUint32(0, true) + 4 === init.byteLength
+        ? String.fromCharCode(...new Uint16Array(init.slice(4).buffer)) : '';
+      const id = /^skd:\/\/([0-9a-fA-F]+)/.exec(uri);
+      if (!id) throw new Error('no skd:// asset in ' + JSON.stringify(uri));
+      // The init data, then the asset's ID and the certificate, each after
+      // its length: what the prefixed key system takes.
+      const data = new Uint8Array(init.byteLength + 4 + id[1].length * 2 + 4 + cert.byteLength);
+      const out = new DataView(data.buffer);
+      let at = 0;
+      data.set(init, at); at += init.byteLength;
+      out.setUint32(at, id[1].length * 2, true); at += 4;
+      for (const c of id[1]) { out.setUint16(at, c.charCodeAt(0), true); at += 2; }
+      out.setUint32(at, cert.byteLength, true); at += 4;
+      data.set(cert, at);
+      if (!a.webkitKeys) a.webkitSetMediaKeys(new WebKitMediaKeys('com.apple.fps.1_0'));
+      session = a.webkitKeys.createSession('video/mp4', data);
+      session.addEventListener('webkitkeymessage', async (m) => {
+        try {
+          const r = await fetch('/license?gen=' + gen, { method: 'POST', body: m.message });
+          if (!r.ok) return fail('keySystemLicenseRequestFailed', r.status);
+          session.update(new Uint8Array(await r.arrayBuffer()));
+        } catch (err) {
+          fail('keySystemLicenseRequestFailed ' + (err && err.message ? err.message : String(err)));
+        }
+      });
+      session.addEventListener('webkitkeyerror', () => {
+        const err = session.error;
+        fail('keySystemSessionError ' + (err ? err.code + '/' + err.systemCode : ''));
+      });
+    } catch (err) {
+      fail('keySystemNoSession ' + err.message);
+    }
+  });
+  return native(a, handlers, () => { if (session) session.close(); });
+}
+
+// native plays in the media element itself: HLS, as WebKit does, or a
+// file as it is, as every engine does. It answers what load uses of hls.js;
+// handlers hear its key system's errors, and close closes what it opened.
+function native(a, handlers, close) {
+  let src = '';
+  return {
+    on(name, fn) { if (name === Hls.Events.ERROR) handlers.push(fn); },
+    loadSource(s) { src = s; if (a.src) a.src = s; },
+    attachMedia() { a.src = src; },
+    // The element loads on its own, and stops while paused.
+    startLoad() {},
+    stopLoad() {},
+    recoverMediaError() {
+      // load() already captures t.seek before calling recoverMediaError() and
+      // restores it once on loadedmetadata, so re-assigning src avoids stacking
+      // duplicate loadedmetadata listeners that would overwrite t.seek with 0.
+      a.src = src;
+    },
+    destroy() {
+      close();
+      a.removeAttribute('src');
+      a.load();
+    },
+  };
+}
+
+window.vinyl = {
+  // kind is 'file' for a file that plays as it is, an episode's where its
+  // podcast keeps it: no manifest, no key system.
+  load(gen, kind) {
+    const file = kind === 'file';
+    vinyl.unload(cur && cur.gen);
+    const a = document.createElement(videoPage ? 'video' : 'audio');
+    a.volume = volume;
+    a.playsInline = true;
+    document.body.append(a);
+    const hls = file ? native(a, [], () => {}) : keySystem === 'com.apple.fps.1_0' ? nativeFairPlay(gen, a) : new Hls({
+      emeEnabled: true,
+      // The hidden audio page handles small fMP4 segments and has no UI
+      // to paint. Avoid a separate JS worker for every song.
+      enableWorker: videoPage,
+      maxBufferLength: videoPage ? 30 : 16,
+      maxMaxBufferLength: videoPage ? 60 : 24,
+      maxBufferSize: (videoPage ? 60 : 0.5) * 1024 * 1024,
+      capLevelToPlayerSize: videoPage,
+      backBufferLength: videoPage ? 30 : 5,
+      drmSystems: { [keySystem]: { licenseUrl: '/license?gen=' + gen, serverCertificateUrl: '/cert?gen=' + gen } },
+    });
+    // tries counts the recoveries, four at most; want is whether to play;
+    // asked is how many times Vinyl had asked to play or pause.
+    const t = { gen, a, hls, seek: null, seekSeq: 0, tries: 0, want: false, asked: 0, eventSeq: 0, endSeq: 0, eventChain: Promise.resolve(), ending: false, lastTime: 0, still: 0, heard: false, recovering: false, retryTimer: null };
+    const finish = (reason) => {
+      if (cur !== t || t.ending) return;
+      t.ending = true;
+      const seq = ++t.endSeq;
+      const report = async () => {
+        if (cur !== t || !t.ending || t.endSeq !== seq) return;
+        try {
+          const response = await fetch('/event', {
+            method: 'POST', signal: AbortSignal.timeout(5000),
+            body: JSON.stringify({ gen, type: 'ended', t: a.currentTime, seq, msg: reason }),
+          });
+          if (!response.ok) throw new Error('event http=' + response.status);
+        } catch {
+          if (cur === t && t.ending && t.endSeq === seq) t.endTimer = setTimeout(report, 1000);
+        }
+      };
+      report();
+    };
+    t.watch = setInterval(() => {
+      const position = a.currentTime;
+      const moved = position > t.lastTime + 0.001;
+      t.lastTime = position;
+      const duration = a.duration;
+      const tail = Number.isFinite(duration) && duration > 0 && position >= duration - 0.25 && position <= duration + 0.25;
+      const buffered = a.buffered;
+      const complete = buffered.length > 0 && buffered.start(buffered.length - 1) <= position && buffered.end(buffered.length - 1) >= duration - 0.05;
+      if (!t.want || t.ending || !t.heard || a.paused || a.seeking || a.error || !tail || !complete || moved) {
+        t.still = 0;
+        return;
+      }
+      if (++t.still >= 4) finish('tail stalled');
+    }, 1000);
+    // A network or media error is tried again with backoff; a licence turned
+    // down, or a fifth error, is reported: Vinyl knows how the licence service
+    // answered.
+    const fail = (what) => {
+      const again = t.tries < 4 && what.type !== 'licence';
+      if (!again) return send(gen, 'error', t.seek != null ? t.seek : a.currentTime, what.msg);
+      const delay = [300, 700, 1500, 2500][t.tries] || 2500;
+      t.tries++;
+      send(gen, 'retry', t.seek != null ? t.seek : a.currentTime, what.msg);
+      clearTimeout(t.retryTimer);
+      t.retryTimer = setTimeout(() => {
+        if (cur !== t) return;
+        if (what.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          // Without the manifest, there is nothing to start loading from.
+          if (what.details.startsWith('manifest')) hls.loadSource(src); else hls.startLoad();
+        } else {
+          if (a.currentTime > 0 && t.seek == null) t.seek = a.currentTime;
+          t.recovering = true;
+          hls.recoverMediaError();
+          if (t.want) a.play().catch(() => {});
+        }
+      }, delay);
+    };
+    hls.on(Hls.Events.ERROR, (e, d) => {
+      if (!d.fatal) return;
+      const msg = d.type + ' ' + d.details + (d.response && d.response.code ? ' http=' + d.response.code : '');
+      fail({ type: d.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR ? 'licence' : d.type, details: d.details, msg });
+    });
+    for (const n of ['playing', 'pause', 'waiting', 'seeked']) a.addEventListener(n, () => {
+      if (n === 'playing') { t.heard = true; t.tries = 0; t.recovering = false; takeSystemActions(); }
+      if (t.recovering || (t.seek != null && n !== 'seeked')) return;
+      // WebKit pauses the element itself for the system: the media keys,
+      // Control Center, or an app such as Mami pausing what plays while one
+      // talks. Vinyl hears it as the system's; a pause it asked for, or the
+      // one at the end, is its own.
+      if (n === 'pause' && cur === t && t.want && a.paused && !a.ended) {
+        t.want = false;
+        t.still = 0;
+        rest(t);
+        return sendOrdered(t, 'system-pause', a.currentTime, '', t.asked, t.seekSeq);
+      }
+      sendOrdered(t, n, a.currentTime, '', ++t.eventSeq, t.seekSeq);
+    });
+    // And plays it again for them, where a long pause may have stopped
+    // loading it.
+    a.addEventListener('play', () => {
+      if (cur !== t || t.want || a.paused) return;
+      t.want = true;
+      wake(t);
+      sendOrdered(t, 'system-play', a.currentTime, '', t.asked, t.seekSeq);
+    });
+    a.addEventListener('ended', () => finish('media ended'));
+    a.addEventListener('seeking', () => { t.still = 0; t.heard = false; });
+    a.addEventListener('timeupdate', () => { if (!t.recovering && t.seek == null) send(gen, 'time', a.currentTime, '', ++t.eventSeq, t.seekSeq); });
+    a.addEventListener('error', () => fail({ type: Hls.ErrorTypes.MEDIA_ERROR, details: '', msg: 'media ' + (a.error ? a.error.code + ' ' + a.error.message : '') }));
+    a.addEventListener('loadedmetadata', () => {
+      t.recovering = false;
+      if (t.seek != null) { a.currentTime = t.seek; t.seek = null; }
+      if (file && Number.isFinite(a.duration)) send(gen, 'duration', a.duration);
+    });
+    const src = '/m/' + gen + (file ? '/0' : '/track.m3u8');
+    hls.loadSource(src);
+    hls.attachMedia(a);
+    cur = t;
+  },
+  play(gen, asked) {
+    if (!cur || cur.gen !== gen) return;
+    const a = cur.a;
+    cur.want = true;
+    if (asked) cur.asked = asked;
+    wake(cur);
+    const p = a.play();
+    if (p) p.catch((e) => { if (e.name !== 'AbortError') send(gen, 'error', a.currentTime, 'play ' + e.name + ': ' + e.message); });
+  },
+  pause(gen, asked) {
+    if (!cur || cur.gen !== gen) return;
+    const t = cur;
+    t.want = false;
+    if (asked) t.asked = asked;
+    t.still = 0;
+    t.a.pause();
+    rest(t);
+  },
+  seek(gen, t, seekSeq) {
+    if (!cur || cur.gen !== gen) return;
+    cur.ending = false;
+    cur.still = 0;
+    cur.heard = false;
+    if (seekSeq) cur.seekSeq = seekSeq;
+    clearTimeout(cur.endTimer);
+    if (cur.a.readyState >= 1) cur.a.currentTime = t; else cur.seek = t;
+  },
+  volume(v) {
+    volume = Math.max(0, Math.min(1, v));
+    if (cur) cur.a.volume = volume;
+  },
+  // meta names what plays to the system, which WebKit shows it the page
+  // as: titled Vinyl, naming no song, without it.
+  meta(m) {
+    if (typeof MediaMetadata === 'undefined') return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: m.title, artist: m.artist, album: m.album,
+      artwork: m.artwork ? [{ src: m.artwork }] : [],
+    });
+    takeSystemActions();
+  },
+  unload(gen) {
+    if (!cur || cur.gen !== gen) return;
+    clearTimeout(cur.pauseTimer);
+    clearTimeout(cur.endTimer);
+    clearTimeout(cur.retryTimer);
+    clearInterval(cur.watch);
+    cur.hls.destroy();
+    cur.a.remove();
+    cur = null;
+  },
+};
+window.addEventListener('error', (event) => send(0, 'backend-error', 0, 'audio page: ' + event.message));
+window.addEventListener('unhandledrejection', (event) => {
+  // hls.js can reject its certificate promise outside the track's error
+  // listener. Keep the error with the track that asked for it.
+  const data = event.reason?.data;
+  if (data?.details === Hls.ErrorDetails.KEY_SYSTEM_SERVER_CERTIFICATE_REQUEST_FAILED) {
+    const gen = Number(/[?&]gen=([0-9]+)(?:&|$)/.exec(data.response?.url || '')?.[1]);
+    event.preventDefault();
+    if (cur?.gen === gen) send(gen, 'error', cur.seek ?? cur.a.currentTime, data.type + ' ' + data.details);
+    return;
+  }
+  send(0, 'backend-error', 0, 'audio page: ' + String(event.reason));
+});
+(async function ready() {
+  try {
+    const response = await fetch('/event', {
+      method: 'POST', signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ gen: 0, type: 'ready' }),
+    });
+    if (!response.ok) throw new Error('ready http=' + response.status);
+  } catch {
+    setTimeout(ready, 1000);
+  }
+})();
+const controlKey = typeof location === 'undefined' ? null : /^#control=([a-f0-9]{64})$/.exec(location.hash);
+if (controlKey) {
+  history.replaceState(null, '', location.pathname + location.search);
+  (async () => {
+    for (;;) {
+      let command = null;
+      try {
+        const response = await fetch('/commands', { headers: { 'X-Vinyl-Key': controlKey[1] } });
+        if (!response.ok) {
+          send(0, 'backend-error', 0, 'commands http=' + response.status);
+          return;
+        }
+        command = await response.json();
+      } catch (err) {
+        send(0, 'backend-error', 0, 'commands: ' + String(err));
+        return;
+      }
+      if (command) {
+        try {
+          Function(command)();
+        } catch (err) {
+          send(0, 'backend-error', 0, 'command eval: ' + String(err));
+        }
+      }
+    }
+  })();
+}
+</script>

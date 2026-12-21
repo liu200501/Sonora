@@ -1,0 +1,22 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "solid": "extended-gray:0.96000,1.00000"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "record.png",
+          "name": "record"
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

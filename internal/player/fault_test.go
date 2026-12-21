@@ -1,0 +1,473 @@
+package player
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"vinyl/internal/spotify"
+)
+
+// licensed sets up a player that plays in a Web with no page, the licence
+// service the handler, as the web player signed in as "old": the track at
+// the head of the queue loaded, as track 1. It returns what the player
+// posts, the player and the waits it asked for, whose functions the test
+// runs.
+func licensed(t *testing.T, licence http.HandlerFunc) (chan func(), *Player, *[]func()) {
+	t.Helper()
+	srv := httptest.NewServer(licence)
+	host, res := licenseHost, resolve
+	licenseHost = srv.URL
+	resolve = func(string) (*spotify.Media, error) {
+		return &spotify.Media{Manifest: "#EXTM3U\nhttps://cdn.test/a.mp4\n", Duration: time.Minute}, nil
+	}
+	spotify.SetIdentity(spotify.Identity{Token: "old", Expires: time.Now().Add(time.Hour)})
+	var waits []func()
+	after := afterFunc
+	afterFunc = func(d time.Duration, fn func()) { waits = append(waits, fn) }
+	t.Cleanup(func() {
+		srv.Close()
+		licenseHost, resolve, afterFunc = host, res, after
+		spotify.SetIdentity(spotify.Identity{})
+		spotify.Renew = nil
+	})
+
+	ch := make(chan func(), 16)
+	p := New(func(fn func()) { ch <- fn })
+	p.Web = &Web{addr: "127.0.0.1:1", cmds: make(chan string, 256), vol: make(chan float64, 1), outs: map[int]*webOut{}}
+	p.PlayQueue([]spotify.Track{{ID: "1"}, {ID: "2"}, {ID: "3"}}, 0)
+	next(t, ch)
+	if p.out == nil {
+		t.Fatal("did not load")
+	}
+	return ch, p, &waits
+}
+
+// page asks the server what the page in the web view would, and returns
+// the status it answers.
+func page(p *Player, method, path, body string) int {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(method, "http://"+p.Web.addr+path, strings.NewReader(body))
+	p.Web.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// fails asks for the licence of track gen as the page would, which the page
+// then reports it could not play.
+func fails(t *testing.T, ch chan func(), p *Player, gen string) {
+	t.Helper()
+	page(p, http.MethodPost, "/license?gen="+gen, "challenge")
+	page(p, http.MethodPost, "/event", `{"gen":`+gen+`,"type":"error","msg":"keySystemError keySystemLicenseRequestFailed"}`)
+	next(t, ch)
+}
+
+// A licence turned away for asking too often waits as long as Spotify asks,
+// saying so, then loads the track again; it doesn't give up on it.
+func TestThrottledLicenceWaits(t *testing.T) {
+	var asked int
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	fails(t, ch, p, "1")
+	// The page reports it twice, as the licence and the media element both
+	// fail: the second didn't pass for the track ending, on to the next.
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"error","msg":"media 3"}`)
+	for len(ch) > 0 {
+		next(t, ch)
+	}
+	if !p.waiting || p.Err() == "" || !p.Playing() || p.Current().ID != "1" {
+		t.Fatalf("throttled: err %q, playing %v, track %s", p.Err(), p.Playing(), p.Current().ID)
+	}
+	if len(*waits) != 1 || asked != 1 {
+		t.Fatalf("%d waits, licence asked %d times", len(*waits), asked)
+	}
+	(*waits)[0]()
+	next(t, ch)
+	if !p.Loading() || p.Current().ID != "1" || p.Err() != "" {
+		t.Fatalf("after the wait: loading %v, track %s, err %q", p.Loading(), p.Current().ID, p.Err())
+	}
+	next(t, ch)
+	if p.out == nil {
+		t.Fatal("did not load again")
+	}
+}
+
+// Turned away for asking too often where the audio is, the track waits too,
+// rather than the queue skipping on through tracks that would be as well.
+func TestThrottledMediaWaits(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {})
+	resolve = func(string) (*spotify.Media, error) { return nil, &spotify.Throttled{Wait: 3 * time.Second} }
+	p.Next()
+	next(t, ch)
+	if p.Current().ID != "2" || !p.waiting || p.Err() == "" || len(*waits) != 1 {
+		t.Fatalf("track %s, err %q, %d waits", p.Current().ID, p.Err(), len(*waits))
+	}
+}
+
+// When Spotify returns 429 and ResolveSpotifyFallback supplies a playable
+// stream, the player switches to it instead of stalling in a throttle wait.
+func TestThrottleFallsBackToAlternativeSourceWhenConfigured(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	fallbackCalls := 0
+	p.ResolveSpotifyFallback = func(ctx context.Context, tr spotify.Track) (*spotify.Media, error) {
+		fallbackCalls++
+		return &spotify.Media{File: "http://fallback.example/audio.mp3", Duration: 200 * time.Second}, nil
+	}
+	fails(t, ch, p, "1")
+	next(t, ch) // fallback resolution posts back to UI thread
+	if fallbackCalls != 1 {
+		t.Fatalf("expected 1 fallback call, got %d", fallbackCalls)
+	}
+	if p.Err() != "" || !p.Playing() || len(*waits) != 0 {
+		t.Fatalf("after fallback: err=%q playing=%v waits=%d", p.Err(), p.Playing(), len(*waits))
+	}
+	if p.media == nil || p.media.File != "http://fallback.example/audio.mp3" {
+		t.Fatalf("expected fallback media to be loaded, got %+v", p.media)
+	}
+
+	// During the 429 cooldown window, the next Spotify track should prefer the
+	// fallback directly without hitting Spotify resolve/license again.
+	spotifyCalls := 0
+	resolve = func(string) (*spotify.Media, error) {
+		spotifyCalls++
+		return &spotify.Media{Duration: 200 * time.Second}, nil
+	}
+	p.Next()
+	next(t, ch)
+	if fallbackCalls != 2 || spotifyCalls != 0 {
+		t.Fatalf("during cooldown expected fallback-first without Spotify call: fallbackCalls=%d spotifyCalls=%d", fallbackCalls, spotifyCalls)
+	}
+}
+
+// A failed alternate lookup or a prefetched manifest used to bypass the licence cooldown on Next.
+func TestThrottledSkipWaitsForOriginalDeadline(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	var deadlines []time.Time
+	p.OnSpotifyThrottle = func(until time.Time) { deadlines = append(deadlines, until) }
+	p.ResolveSpotifyFallback = func(context.Context, spotify.Track) (*spotify.Media, error) {
+		return nil, errors.New("no match")
+	}
+	var requests int
+	original := resolve
+	resolve = func(uri string) (*spotify.Media, error) {
+		requests++
+		return original(uri)
+	}
+	fails(t, ch, p, "1")
+	next(t, ch)
+	if len(deadlines) != 1 || len(*waits) != 1 || !p.waiting || p.Loading() {
+		t.Fatalf("first miss: deadlines=%v waits=%d waiting=%t loading=%t", deadlines, len(*waits), p.waiting, p.Loading())
+	}
+	p.upNext.id, p.upNext.m, p.upNext.at = "2", &spotify.Media{Manifest: "cached"}, time.Now()
+	p.Next()
+	next(t, ch)
+	p.Next()
+	next(t, ch)
+	if len(*waits) != 3 || requests != 0 || p.Ready() || !p.waiting || p.Current().ID != "3" ||
+		len(deadlines) != 1 || !p.spotifyThrottleUntil.Equal(deadlines[0]) {
+		t.Fatalf("cooldown bypassed: requests=%d ready=%t waits=%d deadlines=%v", requests, p.Ready(), len(*waits), deadlines)
+	}
+	for _, stale := range (*waits)[:2] {
+		stale()
+		next(t, ch)
+	}
+	if !p.waiting || p.Current().ID != "3" {
+		t.Fatal("stale retry changed the current song")
+	}
+	(*waits)[2]()
+	next(t, ch)
+	next(t, ch)
+	if requests != 1 || !p.Ready() || p.Current().ID != "3" {
+		t.Fatalf("retry: requests=%d ready=%t song=%s", requests, p.Ready(), p.Current().ID)
+	}
+}
+
+// Changing songs cancels the old provider lookup, even when it returns a playable result late.
+func TestThrottledSkipCancelsOldLookup(t *testing.T) {
+	ch, p, _ := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	p.ResolveSpotifyFallback = func(ctx context.Context, tr spotify.Track) (*spotify.Media, error) {
+		if tr.ID == "1" {
+			started <- ctx
+			<-release
+		}
+		return &spotify.Media{File: "http://fallback.example/" + tr.ID}, nil
+	}
+	fails(t, ch, p, "1")
+	old := <-started
+	p.Next()
+	next(t, ch)
+	cancelled := errors.Is(old.Err(), context.Canceled)
+	close(release)
+	next(t, ch)
+	if !cancelled || p.media == nil || p.media.File != "http://fallback.example/2" || p.Current().ID != "2" {
+		t.Fatalf("stale lookup: cancelled=%t media=%v track=%s", cancelled, p.media, p.Current().ID)
+	}
+}
+
+// A provider's own 429 must not block the next Spotify song.
+func TestExternalThrottleDoesNotBlockSpotify(t *testing.T) {
+	ch, p, waits := licensed(t, func(http.ResponseWriter, *http.Request) {})
+	p.ResolveNetEase = func(context.Context, spotify.Track) (*spotify.Media, error) {
+		return nil, &spotify.Throttled{Provider: "网易云", Wait: time.Minute}
+	}
+	p.PlayQueue([]spotify.Track{{ID: "netease:1"}, {ID: "2"}}, 0)
+	next(t, ch)
+	if !p.waiting || len(*waits) != 1 {
+		t.Fatal("missing provider backoff")
+	}
+	p.Next()
+	next(t, ch)
+	if p.Current().ID != "2" || !p.Ready() || p.waiting {
+		t.Fatal("external provider blocked Spotify")
+	}
+}
+
+// A long licence wait used to keep the browser alive even when there was no audio to play.
+func TestThrottledReleaseAndResume(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	defer p.CloseWeb()
+	p.NewWeb = func() (*Web, error) {
+		return &Web{cmds: make(chan string, 64), vol: make(chan float64, 1), outs: map[int]*webOut{}}, nil
+	}
+	p.out.Seek(21 * time.Second)
+	fails(t, ch, p, "1")
+	if p.idle == nil || len(*waits) != 1 {
+		t.Fatal("no idle release or retry scheduled")
+	}
+	old := p.Web
+	p.releaseIdle(p.idleGen)
+	p.ApplyConnect(*p.Current(), -1, false)
+	if p.Web != nil || !p.waiting || !p.Playing() || p.Loading() || len(*waits) != 1 {
+		t.Fatal("idle release or Connect refresh interrupted the cooldown")
+	}
+	(*waits)[0]()
+	next(t, ch)
+	next(t, ch)
+	if p.Web == old || !p.Ready() || !p.Playing() || p.Position() != 21*time.Second {
+		t.Fatalf("did not resume from saved position: ready=%t position=%v", p.Ready(), p.Position())
+	}
+}
+
+// Paused while it waits, the track doesn't load once the wait is over.
+func TestThrottledPausedStays(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	fails(t, ch, p, "1")
+	p.TogglePlay()
+	(*waits)[0]()
+	next(t, ch)
+	if p.Loading() || p.Playing() {
+		t.Fatalf("loading %v, playing %v after the wait, paused", p.Loading(), p.Playing())
+	}
+}
+
+// A licence refused stops at the track: the rest of the queue would be
+// refused too.
+func TestRefusedLicenceStops(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	fails(t, ch, p, "1")
+	next(t, ch) // the network is up
+	if p.Playing() || p.Current().ID != "1" || p.Err() != "这首歌暂时无法播放" || len(*waits) != 0 {
+		t.Fatalf("refused: playing %v, track %s, err %q, %d waits", p.Playing(), p.Current().ID, p.Err(), len(*waits))
+	}
+}
+
+// A track the page gave up on, its licence granted, goes on to the next.
+func TestFailedTrackSkips(t *testing.T) {
+	ch, p, _ := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("licence"))
+	})
+	fails(t, ch, p, "1")
+	next(t, ch) // the network is up
+	if !p.Loading() || p.Current().ID != "2" {
+		t.Fatalf("loading %v, track %s; want track 2 loading", p.Loading(), p.Current().ID)
+	}
+}
+
+// A licence asked for with an identity run out is asked for again with a
+// fresh one.
+func TestLicenceRenewsIdentity(t *testing.T) {
+	_, p, _ := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer new" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Write([]byte("licence"))
+	})
+	renewed := 0
+	spotify.Renew = func() (spotify.Identity, error) {
+		renewed++
+		return spotify.Identity{Token: "new", Expires: time.Now().Add(time.Hour)}, nil
+	}
+	if code := page(p, http.MethodPost, "/license?gen=1", "challenge"); code != http.StatusOK || renewed != 1 {
+		t.Fatalf("answered %d, renewed %d times", code, renewed)
+	}
+}
+
+// offlineFor has Spotify be unreachable until the test ends, or it calls the
+// function returned.
+func offlineFor(t *testing.T) (back func()) {
+	online = func() bool { return false }
+	back = func() { online = func() bool { return true } }
+	t.Cleanup(back)
+	return back
+}
+
+// A track that stopped as the network went down waits for it, where it was,
+// and plays on from there once it is back: it went on to the next, which
+// could not load either, and so through the queue to its end, stopped.
+func TestOfflineWaitsWhereItWas(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("licence"))
+	})
+	back := offlineFor(t)
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"playing","t":42}`)
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"error","msg":"networkError fragLoadError http=502"}`)
+	next(t, ch)
+	next(t, ch)
+	if p.Current().ID != "1" || !p.Playing() || p.Err() != "网络已断开，恢复后接着播放" || len(*waits) != 1 {
+		t.Fatalf("offline: track %s, playing %v, err %q, %d waits", p.Current().ID, p.Playing(), p.Err(), len(*waits))
+	}
+	if pos := p.Position(); pos < 42*time.Second || pos > 43*time.Second {
+		t.Fatalf("offline at %v; want where it was, 42s", pos)
+	}
+	back()
+	(*waits)[0]()
+	next(t, ch)
+	if !p.Loading() || p.Current().ID != "1" || p.Err() != "" || p.Position() < 42*time.Second {
+		t.Fatalf("back online: loading %v, track %s, err %q, at %v", p.Loading(), p.Current().ID, p.Err(), p.Position())
+	}
+}
+
+// A track that can't load as the network is down waits for it too, longer
+// each time it is still down, rather than the queue skipping on.
+func TestOfflineLoadWaits(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {})
+	offlineFor(t)
+	resolve = func(string) (*spotify.Media, error) { return nil, errors.New("dial tcp: no route to host") }
+	p.Next()
+	next(t, ch)
+	next(t, ch)
+	if p.Current().ID != "2" || p.Err() != "网络已断开，恢复后接着播放" || len(*waits) != 1 {
+		t.Fatalf("track %s, err %q, %d waits", p.Current().ID, p.Err(), len(*waits))
+	}
+	(*waits)[0]()
+	next(t, ch) // loads again
+	next(t, ch) // fails
+	next(t, ch) // still offline
+	if p.Current().ID != "2" || len(*waits) != 2 || p.offline != 2 {
+		t.Fatalf("still offline: track %s, %d waits, %d times", p.Current().ID, len(*waits), p.offline)
+	}
+	// Back, it waits the shortest again the next time.
+	resolve = func(string) (*spotify.Media, error) {
+		return &spotify.Media{Manifest: "#EXTM3U\n", Duration: time.Minute}, nil
+	}
+	(*waits)[1]()
+	next(t, ch)
+	next(t, ch)
+	if p.out == nil || p.offline != 0 {
+		t.Fatalf("back online: loaded %v, %d times offline", p.out != nil, p.offline)
+	}
+}
+
+// A network error after a proxy node switch (when the network is already up
+// again) retries the current track at its position up to flakyTries times
+// before skipping to the next song.
+func TestNetworkErrorReloadsAtPositionWhenOnline(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("licence"))
+	})
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"playing","t":42}`)
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"error","msg":"networkError fragLoadError http=502"}`)
+	next(t, ch) // ended -> unlessOffline
+	next(t, ch) // online() is true -> waits to retry track 1 at 42s
+	if p.Current().ID != "1" || !p.Playing() || p.Err() != "网络不稳定，正在重试" || len(*waits) != 1 {
+		t.Fatalf("after networkError: track %s, playing %v, err %q, waits %d", p.Current().ID, p.Playing(), p.Err(), len(*waits))
+	}
+	(*waits)[0]()
+	next(t, ch) // loadSkipping
+	next(t, ch) // resolveMedia -> open
+	if p.Current().ID != "1" || !p.Playing() || p.out == nil || p.Position() < 42*time.Second {
+		t.Fatalf("after retry: track %s, playing %v, out %v, pos %v", p.Current().ID, p.Playing(), p.out != nil, p.Position())
+	}
+}
+
+// A track that can't load as its identity could not be renewed in time,
+// Spotify answering, is tried again, and passed over only after a few
+// tries: a link dropping connections had three tracks skipped that way,
+// each renewal timing out, and playback stopped.
+func TestRenewalTimeoutTriesAgain(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {})
+	resolve = func(string) (*spotify.Media, error) { return nil, context.DeadlineExceeded }
+	p.Next()
+	next(t, ch) // fails to load
+	next(t, ch) // the network is up
+	for i := range flakyTries {
+		if p.Current().ID != "2" || !p.Playing() || p.Err() != "网络不稳定，正在重试" || len(*waits) != i+1 {
+			t.Fatalf("try %d: track %s, playing %v, err %q, %d waits", i, p.Current().ID, p.Playing(), p.Err(), len(*waits))
+		}
+		(*waits)[i]()
+		next(t, ch) // loads again
+		next(t, ch) // fails
+		next(t, ch) // the network is up
+	}
+	if p.Current().ID != "3" {
+		t.Fatalf("after %d tries: track %s; want it passed over", flakyTries, p.Current().ID)
+	}
+}
+
+// A track the network cut off as it played, Spotify answering again by the
+// time the page gave up, plays on where it was rather than the queue
+// skipping to the next.
+func TestNetworkCutPlaysOnWhereItWas(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("licence"))
+	})
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"playing","t":42}`)
+	page(p, http.MethodPost, "/event", `{"gen":1,"type":"error","msg":"networkError fragLoadError http=502"}`)
+	next(t, ch)
+	next(t, ch) // the network is up
+	if p.Current().ID != "1" || !p.Playing() || len(*waits) != 1 {
+		t.Fatalf("track %s, playing %v, %d waits; want track 1 waiting", p.Current().ID, p.Playing(), len(*waits))
+	}
+	(*waits)[0]()
+	next(t, ch)
+	if !p.Loading() || p.Current().ID != "1" || p.Position() < 42*time.Second {
+		t.Fatalf("again: loading %v, track %s, at %v", p.Loading(), p.Current().ID, p.Position())
+	}
+}
+
+// A licence whose identity the network kept from being renewed tries the
+// track again, rather than stopping at it as at a licence refused.
+func TestLicenceRenewalTimeoutTriesAgain(t *testing.T) {
+	ch, p, waits := licensed(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	spotify.Renew = func() (spotify.Identity, error) { return spotify.Identity{}, context.DeadlineExceeded }
+	fails(t, ch, p, "1")
+	next(t, ch) // the network is up
+	if !p.Playing() || p.Current().ID != "1" || p.Err() != "网络不稳定，正在重试" || len(*waits) != 1 {
+		t.Fatalf("playing %v, track %s, err %q, %d waits", p.Playing(), p.Current().ID, p.Err(), len(*waits))
+	}
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Sonora",
+  "identifier": "dev.hfx123456.sonora",
+  "slug": "sonora",
+  "version": "1.2.13",
+  "out": "build",
+  "resources": ["LICENSE", "licenses", "scripts/install-linux-webview.sh"],
+  "macos": { "icon": "AppIcon.icon" },
+  "linux": {
+    "comment": "Spotify desktop client (experimental Linux support)",
+    "categories": ["AudioVideo", "Audio", "Player"],
+    "command": "sonora",
+    "webview": true
+  },
+  "updates": {
+    "publicKey": "mfkxhUuiZEQK+wRXKoHOTwPH2nQbBVgJi/CfGBimslI=",
+    "github": "hfx123456/Sonora",
+    "changelog": "CHANGELOG.md"
+  }
+}
