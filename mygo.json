@@ -2,7 +2,7 @@
   "name": "Sonora",
   "identifier": "dev.hfx123456.sonora",
   "slug": "sonora",
-  "version": "1.2.13",
+  "version": "1.1.0",
   "out": "build",
   "resources": ["LICENSE", "licenses", "scripts/install-linux-webview.sh"],
   "macos": { "icon": "AppIcon.icon" },
@@ -14,7 +14,7 @@
   },
   "updates": {
     "publicKey": "mfkxhUuiZEQK+wRXKoHOTwPH2nQbBVgJi/CfGBimslI=",
-    "github": "hfx123456/Sonora",
+    "github": "liu200501/Sonora",
     "changelog": "CHANGELOG.md"
   }
 }

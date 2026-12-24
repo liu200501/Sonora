@@ -173,7 +173,7 @@ Bring **Spotify, NetEase Cloud Music, QQ Music, local lossless files, and 6 clou
    - **Windows**: Run `sonora-setup-1.2.6-amd64.exe` for one-click install (handles shortcuts & WebView2), or extract `Sonora-1.2.6-windows-amd64.zip`.
    - **macOS**: Download `sonora-1.2.6.dmg` (Apple Silicon & Intel) and drag Sonora to Applications (for the first launch of an unnotarized build, right-click → Open or allow it in Privacy & Security).
    Pure Go native binary (~20 MB) with built-in multi-source lyrics—no `.NET` runtime or extra setup needed.
-2. **Isolated from upstream MySpotify**: Uses its own single-instance lock, icon, identifier (`dev.hfx123456.sonora`), and directories (`%APPDATA%\Sonora` / `%LOCALAPPDATA%\Sonora`), migrating existing settings on first launch without altering the legacy folder.
+2. **Portable**: uses its own single-instance lock and identifier (`dev.hfx123456.sonora`). Settings, sign-in state, playback history, caches, logs and WebView2 data all stay in the `data` folder next to the executable instead of `%APPDATA%` / `%LOCALAPPDATA%`, so the whole folder can be copied or kept on a USB drive.
 
 ```powershell
 $env:CGO_ENABLED = '0'

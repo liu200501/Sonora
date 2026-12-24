@@ -1,0 +1,163 @@
+name: Build Windows AMD64
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0); empty uses v + mygo.json version'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CGO_ENABLED: '0'
+
+jobs:
+  windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") { $tag = "${{ github.ref_name }}" }
+          if (-not $tag) {
+            $version = (Get-Content mygo.json -Raw | ConvertFrom-Json).version
+            $tag = "v$version"
+          }
+          $ver = $tag -replace '^v', ''
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run Go tests (Windows AMD64)
+        run: |
+          . ./scripts/windows-memory.ps1
+          go test -short ./internal/... github.com/egoist/mygo/internal/gpu/d3d11
+
+      - name: Cache NSIS for Windows installer
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\mygo\nsis-*
+          key: nsis-${{ hashFiles('go.sum') }}
+
+      - name: Prepare Windows Authenticode certificate (optional)
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+        run: |
+          if ($env:WINDOWS_CERTIFICATE) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'code-signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $cfg = Get-Content mygo.json -Raw | ConvertFrom-Json
+            if ($cfg.PSObject.Properties['windows'] -and $cfg.windows) {
+              $cfg.windows | Add-Member -NotePropertyName certificate -NotePropertyValue $pfx -Force
+            } else {
+              $cfg | Add-Member -NotePropertyName windows -NotePropertyValue ([pscustomobject]@{ certificate = $pfx }) -Force
+            }
+            [IO.File]::WriteAllText((Resolve-Path mygo.json), ($cfg | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
+          }
+
+      - name: Build Windows AMD64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          . ./scripts/windows-memory.ps1
+          go tool mygo build -platform windows/amd64 -version $env:VER
+
+      - name: Package release files
+        run: |
+          $ver = $env:VER
+          $out = 'build\windows-amd64'
+          $dist = 'dist-win'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          # Single-file executable
+          Copy-Item "$out\Sonora.exe" "$dist\Sonora-$ver-windows-amd64.exe"
+
+          # Directory output packaged as a standard zip (portable, extract and run)
+          $pkg = Join-Path $env:RUNNER_TEMP 'sonora-pkg'
+          if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "$out\Sonora.exe", "$out\LICENSE" -Destination $pkg
+          Copy-Item -Recurse "$out\licenses" -Destination $pkg
+          Compress-Archive -Path "$pkg\*" -DestinationPath "$dist\Sonora-$ver-windows-amd64.zip" -CompressionLevel Optimal
+
+          # Installer and update files (update files exist only with the signing key)
+          Copy-Item "$out\sonora-setup-$ver-amd64.exe" $dist
+          Copy-Item "$out\install.ps1" $dist
+          foreach ($pattern in @('update-windows-*.json', 'sonora-*-windows-*.tar.gz', '*.delta')) {
+            Get-ChildItem "$out\$pattern" -ErrorAction SilentlyContinue | Copy-Item -Destination $dist
+          }
+
+          # SHA256SUMS covering every file on the release page
+          $sums = Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS' } | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path $dist) 'SHA256SUMS'), $sums, (New-Object Text.UTF8Encoding($false)))
+          Get-ChildItem -LiteralPath $dist -File | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64-dist
+          path: dist-win/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:TAG
+          $ver = $env:VER
+          $repo = $env:GITHUB_REPOSITORY
+          $title = "Sonora $tag"
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $lines = Get-Content CHANGELOG.md -Encoding UTF8
+          $notes = New-Object System.Collections.Generic.List[string]
+          $in = $false
+          foreach ($line in $lines) {
+            if ($line -match '^##\s+') {
+              if ($in) { break }
+              $heading = ($line -replace '^##\s+', '').Trim()
+              if ($heading -eq $ver) { $in = $true }
+              continue
+            }
+            if ($in) { $notes.Add($line) }
+          }
+          $notesText = ($notes -join "`n").Trim()
+          if ($notesText) { [IO.File]::WriteAllText($notesFile, $notesText + "`n", (New-Object Text.UTF8Encoding($false))) }
+
+          $assets = @(Get-ChildItem -LiteralPath 'dist-win' -File | ForEach-Object { $_.FullName })
+
+          gh release view $tag -R $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets -R $repo --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($notesText) {
+              gh release edit $tag -R $repo --title $title --notes-file $notesFile
+            } else {
+              gh release edit $tag -R $repo --title $title
+            }
+          } else {
+            $createArgs = @('release', 'create', $tag) + $assets + @('-R', $repo, '--title', $title, '--target', $env:GITHUB_SHA)
+            if ($notesText) { $createArgs += @('--notes-file', $notesFile) } else { $createArgs += '--generate-notes' }
+            gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
