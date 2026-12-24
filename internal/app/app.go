@@ -443,6 +443,11 @@ func (a *app) showMain() {
 const appName = "Sonora"
 
 func Run() error {
+	// Portable mode: production builds keep every setting, cache, log and
+	// browser profile in the data folder next to the executable.
+	if err := enablePortableMode(); err != nil {
+		return err
+	}
 	a := &app{
 		playlists:  map[string]*spotify.Playlist{},
 		loadingPl:  map[string]bool{},
